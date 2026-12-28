@@ -279,10 +279,17 @@ class ColonelClusteredTab extends JPanel {
         if (skipped > 0) {
             api.logging().logToOutput("Skipped " + skipped + " item(s) with no response.");
         }
-        if (analyzable.isEmpty()) {
-            JOptionPane.showMessageDialog(mainPanel,
-                "None of the selected items have a response to analyze.",
-                "Nothing to Analyze", JOptionPane.WARNING_MESSAGE);
+        if (analyzable.size() < 2) {
+            String explanation;
+            if (analyzable.isEmpty()) {
+                explanation = "None of the selected items have a response to analyze.";
+            } else if (requestResponses.size() == 1) {
+                explanation = "Clustering compares responses with each other, so it needs at least two items. Only one item was sent.";
+            } else {
+                explanation = "Clustering compares responses with each other, so it needs at least two items. Only one of the "
+                    + requestResponses.size() + " selected items has a response.";
+            }
+            JOptionPane.showMessageDialog(mainPanel, explanation, "Nothing to Analyze", JOptionPane.WARNING_MESSAGE);
             return;
         }
 
@@ -293,8 +300,8 @@ class ColonelClusteredTab extends JPanel {
 
         SwingWorker<Map<Integer, List<ClusteringEngine.IndexedHttpRequestResponse>>, String> worker = new SwingWorker<>() {
             @Override
-            protected Map<Integer, List<ClusteringEngine.IndexedHttpRequestResponse>> doInBackground() {
-                return clusteringEngine.clusterResponses(analyzable, this::publish);
+            protected Map<Integer, List<ClusteringEngine.IndexedHttpRequestResponse>> doInBackground() throws Exception {
+                return clusteringEngine.runFastClustering(analyzable, this::publish);
             }
 
             @Override
@@ -328,14 +335,18 @@ class ColonelClusteredTab extends JPanel {
                     displayResults(result);
                     deepAnalysisButton.setEnabled(true);
                 } catch (InterruptedException | CancellationException e) {
-                    api.logging().logToOutput("Fast clustering cancelled.");
-                    resultsLabel.setText("Fast clustering cancelled.");
+                    showFastScanCancelled();
                 } catch (ExecutionException e) {
-                    api.logging().logToError(e.getCause());
-                    resultsLabel.setText("Error during clustering: " + e.getCause().getMessage());
-                    JOptionPane.showMessageDialog(mainPanel,
-                        "An error occurred during fast analysis: " + e.getCause().getMessage(),
-                        "Analysis Error", JOptionPane.ERROR_MESSAGE);
+                    Throwable cause = e.getCause();
+                    if (cause instanceof InterruptedException) {
+                        showFastScanCancelled(); // the engine signals a user cancellation this way; it is not an error
+                    } else {
+                        api.logging().logToError(cause);
+                        resultsLabel.setText("Error during clustering: " + cause.getMessage());
+                        JOptionPane.showMessageDialog(mainPanel,
+                            "An error occurred during fast analysis: " + cause.getMessage(),
+                            "Analysis Error", JOptionPane.ERROR_MESSAGE);
+                    }
                 } finally {
                     cardLayout.show(mainPanel, "results");
                 }
@@ -412,20 +423,25 @@ class ColonelClusteredTab extends JPanel {
                         displayResults(result);
                         api.logging().logToOutput("Deep analysis complete.");
                     } else {
-                        api.logging().logToOutput("Deep analysis was cancelled by the user.");
-                        resultsLabel.setText(resultsLabel.getText() + " (Deep analysis cancelled)");
+                        showDeepAnalysisCancelled();
                     }
                 } catch (InterruptedException | CancellationException e) {
-                    api.logging().logToOutput("Deep analysis was cancelled by the user.");
-                    resultsLabel.setText(resultsLabel.getText() + " (Deep analysis cancelled)");
-                    JOptionPane.showMessageDialog(mainPanel,
-                        e.getMessage(),
-                        "Analysis Cancelled", JOptionPane.WARNING_MESSAGE);
+                    showDeepAnalysisCancelled();
                 } catch (ExecutionException e) {
-                    api.logging().logToError(e.getCause());
-                    JOptionPane.showMessageDialog(mainPanel,
-                        "An error occurred during deep analysis: " + e.getCause().getMessage(),
-                        "Analysis Error", JOptionPane.ERROR_MESSAGE);
+                    Throwable cause = e.getCause();
+                    if (cause instanceof InterruptedException) {
+                        showDeepAnalysisCancelled(); // the engine signals a user cancellation this way; it is not an error
+                    } else if (cause instanceof ClusteringEngine.InsufficientMemoryException) {
+                        api.logging().logToOutput("Deep analysis stopped: " + cause.getMessage());
+                        resultsLabel.setText(resultsLabel.getText() + " (Deep analysis stopped: insufficient memory)");
+                        JOptionPane.showMessageDialog(mainPanel, cause.getMessage(),
+                            "Insufficient Memory for Deep Analysis", JOptionPane.WARNING_MESSAGE);
+                    } else {
+                        api.logging().logToError(cause);
+                        JOptionPane.showMessageDialog(mainPanel,
+                            "An error occurred during deep analysis: " + cause.getMessage(),
+                            "Analysis Error", JOptionPane.ERROR_MESSAGE);
+                    }
                 } finally {
                     cardLayout.show(mainPanel, "results");
                     deepAnalysisButton.setEnabled(true);
@@ -437,6 +453,16 @@ class ColonelClusteredTab extends JPanel {
         deepAnalysisWorker.execute();
     }
 
+
+    private void showFastScanCancelled() {
+        api.logging().logToOutput("Fast scan cancelled by user.");
+        resultsLabel.setText("Fast scan cancelled. No results to show; send items again to start a new analysis.");
+    }
+
+    private void showDeepAnalysisCancelled() {
+        api.logging().logToOutput("Deep analysis cancelled by user.");
+        resultsLabel.setText(resultsLabel.getText() + " (Deep analysis cancelled)");
+    }
 
     private void displayResults(Map<Integer, List<ClusteringEngine.IndexedHttpRequestResponse>> clusteredResponses) {
         DefaultMutableTreeNode rootNode = new DefaultMutableTreeNode("Root");

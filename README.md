@@ -1,4 +1,4 @@
-# Colonel Clustered - Response Similarity Clustering (v1.0.1)
+# Colonel Clustered - Response Similarity Clustering (v1.0.2)
 
 **A Burp Suite extension for clustering HTTP responses to find outliers.**
 
@@ -18,7 +18,7 @@ Colonel Clustered provides two different algorithms to perform the response clus
     -   **Text**: Generates character-based 5-grams on plain text content, also sanitizing digits for template resilience.
     -   **Binary/Other**: If the content is not text-based, it generates a set of 5-byte n-grams to find similarities in the binary data.
 
-2.  **Pre-Grouping**: To remain fast even with thousands of responses, the extension performs a single pass to group all perfectly identical responses. It calculates a hash of each response's token set and groups all items that share the same hash. This means the expensive clustering algorithm only has to run on the much smaller set of unique response bodies.
+2.  **Pre-Grouping**: To remain fast even with thousands of responses, the extension performs a single pass to group all perfectly identical responses. It compares the token sets of the responses and groups all items whose token sets are identical. This means the expensive clustering algorithm only has to run on the much smaller set of unique response bodies.
 
 3.  **Dual Clustering Algorithms**: Colonel Clustered offers two distinct clustering algorithms:
 
@@ -30,7 +30,7 @@ Colonel Clustered provides two different algorithms to perform the response clus
         -   It constructs a similarity matrix using Jaccard distance between unique responses.
         -   It iteratively merges the most similar clusters, recording merge distances to determine optimal thresholds.
 
-4.  **Outlier Consolidation**: After clustering, any resulting group containing only a single unique member is considered an outlier. All such outliers are then consolidated into a single, convenient "Outliers" group in the UI.
+4.  **Outlier Consolidation**: After clustering, any resulting group containing only a single response is considered an outlier. A set of identical responses that resembles nothing else is still reported as a cluster. All such outliers are then consolidated into a single, convenient "Outliers" group in the UI.
 
 These two algorithms should provide an easy way to automatically identify server responses that differ in content, even when the response size is an unreliable measure of response differences. 
 
@@ -44,7 +44,7 @@ These two algorithms should provide an easy way to automatically identify server
 
 2.  **Send Responses for Analysis**:
     - Go to any tool in Burp, such as Intruder results or Proxy history.
-    - Select one or more request/response items.
+    - Select two or more request/response items.
     - Right-click and select **"Send to Colonel Clustered"**.
     - A default Fast Scan will automatically begin, and a progress bar will appear to monitor the analysis.
 

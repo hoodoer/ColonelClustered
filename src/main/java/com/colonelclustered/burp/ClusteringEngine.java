@@ -50,6 +50,15 @@ public class ClusteringEngine {
         public int getOriginalIndex() { return originalIndex; }
     }
 
+    /** Thrown when deep analysis would need more heap than Burp has available. */
+    public static class InsufficientMemoryException extends Exception {
+        public InsufficientMemoryException(String message) { super(message); }
+    }
+
+    private static long toMegabytes(long bytes) {
+        return Math.max(1, bytes / (1024 * 1024));
+    }
+
     private final TokenizerFactory tokenizerFactory;
     private final MontoyaApi api;
     private final AtomicBoolean cancellationFlag = new AtomicBoolean(false);
@@ -67,16 +76,12 @@ public class ClusteringEngine {
         cancellationFlag.set(true);
     }
     
-    public Map<Integer, List<IndexedHttpRequestResponse>> clusterResponses(List<HttpRequestResponse> requestResponses, Consumer<String> progressCallback) {
-        try {
-            return runFastClustering(requestResponses, progressCallback);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt(); // Preserve interrupted status
-            api.logging().logToOutput("Fast clustering was cancelled.");
-            return Collections.emptyMap();
-        }
-    }
-
+    /**
+     * Fast scan: DBSCAN with an automatically tuned epsilon. Every item ends up in exactly one
+     * cluster; single-item groups are reported under cluster id -1 ("Outliers").
+     *
+     * @throws InterruptedException if {@link #cancel()} is called while the scan runs
+     */
     public Map<Integer, List<IndexedHttpRequestResponse>> runFastClustering(List<HttpRequestResponse> requestResponses, Consumer<String> progressCallback) throws InterruptedException {
         if (requestResponses.size() < 2) { return Collections.emptyMap(); }
 
@@ -132,7 +137,9 @@ public class ClusteringEngine {
             if (cancellationFlag.get()) {
                 throw new InterruptedException("DBSCAN process cancelled by user.");
             }
-            if (statusMap.get(point) == PointStatus.VISITED) {
+            if (statusMap.containsKey(point)) {
+                // Already placed in a cluster (or marked as noise) while an earlier cluster was
+                // expanded. Seeding it again would put it in a second cluster.
                 continue;
             }
             statusMap.put(point, PointStatus.VISITED);
@@ -197,31 +204,26 @@ public class ClusteringEngine {
         final Map<String, Integer> vocabMap = new HashMap<>();
         int id = 0;
         for (String token : vocabulary) { vocabMap.put(token, id++); }
-        final ConcurrentHashMap<Integer, List<Integer>> hashToOriginalIndices = new ConcurrentHashMap<>();
-        final ConcurrentHashMap<Integer, Set<Integer>> hashToUniqueTokenSet = new ConcurrentHashMap<>();
+        // Identical bodies are grouped by the token set itself, not by its hash code: a Set<Integer>'s
+        // hash code is the sum of its elements, so different bodies (e.g. the JSON key sets {a,d} and
+        // {b,c}) can collide and would otherwise be merged as if they were the same response.
+        final ConcurrentHashMap<Set<Integer>, List<Integer>> tokenSetToOriginalIndices = new ConcurrentHashMap<>();
         IntStream.range(0, requestResponses.size()).parallel().forEach(originalIndex -> {
             if (cancellationFlag.get()) return;
             HttpRequestResponse requestResponse = requestResponses.get(originalIndex);
             Set<String> stringTokens = tokenizerFactory.getTokenizer(requestResponse.response()).tokenize(requestResponse.response().body().getBytes());
             Set<Integer> intTokens = stringTokens.stream().map(vocabMap::get).collect(Collectors.toSet());
-            int hash = intTokens.hashCode();
-            hashToUniqueTokenSet.putIfAbsent(hash, intTokens);
-            hashToOriginalIndices.computeIfAbsent(hash, k -> new CopyOnWriteArrayList<>()).add(originalIndex);
+            tokenSetToOriginalIndices.computeIfAbsent(intTokens, k -> new CopyOnWriteArrayList<>()).add(originalIndex);
         });
-        List<Set<Integer>> uniqueTokenSets = new ArrayList<>(hashToUniqueTokenSet.values());
-        Map<Integer, Integer> hashToUniqueIndex = new HashMap<>();
-        for (int i = 0; i < uniqueTokenSets.size(); i++) {
-            hashToUniqueIndex.put(uniqueTokenSets.get(i).hashCode(), i);
-        }
-        return new PreprocessedData(uniqueTokenSets, hashToOriginalIndices, hashToUniqueIndex);
+        List<Set<Integer>> uniqueTokenSets = new ArrayList<>(tokenSetToOriginalIndices.keySet());
+        return new PreprocessedData(uniqueTokenSets, tokenSetToOriginalIndices);
     }
     
     private static class PreprocessedData {
         final List<Set<Integer>> uniqueTokenSets;
-        final ConcurrentHashMap<Integer, List<Integer>> hashToOriginalIndices;
-        final Map<Integer, Integer> hashToUniqueIndex;
-        PreprocessedData(List<Set<Integer>> u, ConcurrentHashMap<Integer, List<Integer>> h1, Map<Integer, Integer> h2) {
-            this.uniqueTokenSets = u; this.hashToOriginalIndices = h1; this.hashToUniqueIndex = h2;
+        final Map<Set<Integer>, List<Integer>> tokenSetToOriginalIndices;
+        PreprocessedData(List<Set<Integer>> u, Map<Set<Integer>, List<Integer>> originalIndices) {
+            this.uniqueTokenSets = u; this.tokenSetToOriginalIndices = originalIndices;
         }
     }
 
@@ -274,24 +276,35 @@ public class ClusteringEngine {
         for (List<TokenSetPoint> cluster : result.clusters) {
             List<IndexedHttpRequestResponse> fullClusterMembers = new ArrayList<>();
             for (TokenSetPoint point : cluster) {
-                int targetHash = point.getTokenSetHash();
-                List<Integer> originalIndices = data.hashToOriginalIndices.get(targetHash);
+                List<Integer> originalIndices = data.tokenSetToOriginalIndices.get(point.getTokenSet());
                 if (originalIndices != null) {
                     for (int originalIndex : originalIndices) {
                         fullClusterMembers.add(new IndexedHttpRequestResponse(requestResponses.get(originalIndex), originalIndex));
                     }
                 }
             }
-            finalClusteredResponses.put(clusterId++, fullClusterMembers);
+            if (fullClusterMembers.size() == 1) {
+                outliers.addAll(fullClusterMembers); // a cluster with a single item is an outlier
+            } else {
+                finalClusteredResponses.put(clusterId++, fullClusterMembers);
+            }
         }
         
         for (TokenSetPoint point : result.noise) {
-            int targetHash = point.getTokenSetHash();
-            List<Integer> originalIndices = data.hashToOriginalIndices.get(targetHash);
-            if (originalIndices != null) {
-                for (int originalIndex : originalIndices) {
-                    outliers.add(new IndexedHttpRequestResponse(requestResponses.get(originalIndex), originalIndex));
-                }
+            List<Integer> originalIndices = data.tokenSetToOriginalIndices.get(point.getTokenSet());
+            if (originalIndices == null) {
+                continue;
+            }
+            List<IndexedHttpRequestResponse> identicalResponses = new ArrayList<>();
+            for (int originalIndex : originalIndices) {
+                identicalResponses.add(new IndexedHttpRequestResponse(requestResponses.get(originalIndex), originalIndex));
+            }
+            if (identicalResponses.size() == 1) {
+                outliers.addAll(identicalResponses);
+            } else {
+                // Several identical responses that resemble nothing else form a cluster of their own,
+                // as deep analysis already reports them, rather than a set of outliers.
+                finalClusteredResponses.put(clusterId++, identicalResponses);
             }
         }
 
@@ -301,7 +314,13 @@ public class ClusteringEngine {
         return finalClusteredResponses;
     }
 
-    public Map<Integer, List<IndexedHttpRequestResponse>> runDeepClustering(List<HttpRequestResponse> requestResponses, Consumer<String> progressCallback) throws InterruptedException {
+    /**
+     * Deep analysis: average-linkage hierarchical clustering over a full distance matrix.
+     *
+     * @throws InterruptedException        if {@link #cancel()} is called while the analysis runs
+     * @throws InsufficientMemoryException if the distance matrix does not fit in the available heap
+     */
+    public Map<Integer, List<IndexedHttpRequestResponse>> runDeepClustering(List<HttpRequestResponse> requestResponses, Consumer<String> progressCallback) throws InterruptedException, InsufficientMemoryException {
         if (requestResponses.size() < 2) return Collections.emptyMap();
         progressCallback.accept("Preprocessing...|5");
         PreprocessedData data = preprocessResponses(requestResponses);
@@ -316,19 +335,23 @@ public class ClusteringEngine {
         long requiredMemoryForMatrix = (long) numUnique * (long) numUnique * 8;
 
         if (requiredMemoryForMatrix > availableMemory * 0.5) {
-            throw new InterruptedException("Insufficient memory for deep analysis distance matrix. Cancelling to prevent instability.");
+            throw new InsufficientMemoryException(String.format(
+                "Deep analysis of %,d unique responses needs about %,d MB for its distance matrix, but only %,d MB of heap is free. "
+                + "Analyze fewer items, or start Burp with a larger maximum heap size.",
+                numUnique, toMegabytes(requiredMemoryForMatrix), toMegabytes(availableMemory)));
         }
 
         double[][] distanceMatrix = new double[numUnique][numUnique];
         AtomicLong completedRows = new AtomicLong(0);
+        AtomicBoolean lowMemory = new AtomicBoolean(false); // separate from user cancellation so the UI can tell them apart
 
         IntStream.range(0, numUnique).parallel().forEach(i -> {
-            if (cancellationFlag.get()) return;
+            if (cancellationFlag.get() || lowMemory.get()) return;
 
             if (i % 100 == 0) {
                 long currentUsedMemory = runtime.totalMemory() - runtime.freeMemory();
                 if (maxMemory - currentUsedMemory < maxMemory * 0.1) {
-                    cancellationFlag.set(true);
+                    lowMemory.set(true);
                 }
             }
 
@@ -341,7 +364,11 @@ public class ClusteringEngine {
             progressCallback.accept("Calculating distance matrix...|" + percent);
         });
 
-        if (cancellationFlag.get()) throw new InterruptedException("Clustering cancelled due to low memory or user request.");
+        if (cancellationFlag.get()) throw new InterruptedException("Deep analysis cancelled by user.");
+        if (lowMemory.get()) {
+            throw new InsufficientMemoryException("Burp ran low on memory while computing the distance matrix, so deep analysis was stopped to keep Burp stable. "
+                + "Analyze fewer items, or start Burp with a larger maximum heap size.");
+        }
         List<Set<Integer>> bestClustering = findBestClustering(distanceMatrix, (status, percent) -> {
             progressCallback.accept(status + "|" + percent);
         });
@@ -354,9 +381,9 @@ public class ClusteringEngine {
         for (Set<Integer> uniqueCluster : bestClustering) {
             List<IndexedHttpRequestResponse> fullClusterMembers = new ArrayList<>();
             for (int uniqueIndex : uniqueCluster) {
-                int targetHash = data.hashToUniqueIndex.entrySet().stream().filter(e -> e.getValue().equals(uniqueIndex)).map(Map.Entry::getKey).findFirst().orElse(-1);
-                if (targetHash != -1) {
-                    for (int originalIndex : data.hashToOriginalIndices.get(targetHash)) {
+                List<Integer> originalIndices = data.tokenSetToOriginalIndices.get(data.uniqueTokenSets.get(uniqueIndex));
+                if (originalIndices != null) {
+                    for (int originalIndex : originalIndices) {
                         fullClusterMembers.add(new IndexedHttpRequestResponse(requestResponses.get(originalIndex), originalIndex));
                     }
                 }
